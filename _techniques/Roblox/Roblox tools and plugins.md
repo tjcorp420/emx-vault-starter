@@ -18,6 +18,7 @@ Collected by Claude, Oct 2026. Prices and links as shared in the millionaires cl
 | Lune | Runs our Luau rule tests outside Studio | In use |
 | StyLua, Selene | Formatting and linting | In use |
 | Roblox Studio MCP | Claude drives Studio: run Luau, playtest, search assets, screenshots | In use |
+| EMX Script Designer + Studio Executor | Mechanic in plain words → Luau → sandbox place → Run-mode test in Studio (note) | In use (2026-11-03) |
 | luau-lsp (JohnnyMorganz) | Type checking and autocomplete for Luau in editors | Not set up yet |
 | Wally | Luau package manager | Not needed yet |
 
@@ -48,3 +49,13 @@ Blender, Python (numpy, pillow), ffmpeg, Node. Sounds: ElevenLabs sound effects 
 ## Related
 
 Roblox hub · [[_techniques/Roblox/Roblox prompts|Roblox prompts]] · [[_techniques/Roblox/Our Roblox lessons|Our Roblox lessons]]
+
+## Update 2026-11-02 (research chat)
+
+Added, not replacing anything above. Details: AI game dev research - 2026-11-02.
+
+- **Roblox Studio MCP** (the row above) is Roblox's **official built-in** server (`StudioMCP.exe` via `%LOCALAPPDATA%\Roblox\mcp.bat`). It's registered for Crossfire RBX, Freebuild RBX and BELOW RBX. It now has 26 tools, including `generate_mesh`, `generate_material`, `generate_procedural_model`, simulated input and a playtest subagent.
+- **Avoid these community Studio MCPs:** boshyxd/robloxstudio-mcp (archived June 2026, still recommended in TikTok guides), WEPPY, and obfuscated ones. **Chrrxs/robloxstudio-mcp** is the maintained fork: maybe later, pinned.
+- **Checked, not installed:** Graphify (PyPI `graphifyy` is the real name), Ponytail, Roblox Dev (ivar-anon), benhelland/roblox-claude-skills, ShiroKSH/skills. Verdicts are in Reference - Optimize Claude for Roblox Studio (lihfolk).
+- **Blender:** portable 4.5.14 and 5.2.3 are in your apps folder. The official Blender Lab MCP add-on 1.0.3 is already in 5.2's config (server not set up). ahujasid's "MCP for Blender" is now PyPI `mcp-for-blender`.
+- **Worth adding later (needs your OK):** luau-lsp 1.70.1, Asphalt 2.0.2 (asset upload plus id tables), Jest Roblox via Wally.

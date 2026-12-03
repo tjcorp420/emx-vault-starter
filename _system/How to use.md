@@ -111,7 +111,7 @@ summary: The easy guide to everything in the EMX vault. Start here, then jump to
 
 - **Projects → Assets** shows every image, sound, model and video in your projects.
 - Set where each one came from (yours, CC0, licensed…). **Apply to every file in this folder** does a whole folder at once.
-- Published Roblox games use only your own, CC0 or Roblox-licensed assets.
+- Unlicensed assets are allowed if they improve the game (your rule, 2026-11-04). Still set where each came from, so a replacement is quick if there's a complaint.
 
 ## Automations
 
@@ -134,6 +134,25 @@ On a project's hub banner:
 - **Hand off** closes a long chat cleanly and gives you a prompt to start a fresh one.
 
 Each button copies a short prompt. Paste it into Claude.
+
+## The Claude hub (skills and usage)
+
+Click the **brain icon** on the left ribbon, or run **Claude hub** from the command palette.
+
+- **Skills:** every skill on this PC, with how often it's used and when. Click one for its details. A warning triangle means something in it needs fixing.
+- **New skill** makes one. **Edit** changes one of yours. **Copy upgrade prompt** gives you a prompt to paste into Claude on either account.
+- **Versions:** a version of your skills is saved every 30 minutes if something changed, and around every edit here. **Restore** puts an old one back, and saves the current one first so you can undo it. If another session saved a skill while you were editing it, the save stops and tells you.
+- **Tree:** the same skills sorted by where they come from and what family they belong to.
+- **See them as a graph:** opens the skills in the neural graph, in any realm, including your own. Lines show skills that mention each other. Click a light to open that skill. Picking a realm here changes your main graph's look too. **Undo Realm** steps back.
+- **Usage:** each account's 5-hour and weekly limits, then this PC's tokens over 5 hours, 24 hours, a week, a month or lifetime, by project and by model. Click a project to filter.
+
+Good to know:
+
+- The Usage tab updates itself every minute while you can see it. It waits if you're hovering over a chart or typing, so nothing jumps.
+- Limits come from the Claude desktop app's own record, with no login. They only change when the app takes a new reading, about every 5 minutes for an account in use. Each account only has an ID there, so click **Rename** once you can tell which is which.
+- **Log in for reset times** is optional. Sign in yourself with **Continue with email**. **Continue with Google can't work in that window.** The sign-in stays in that window's own browser storage. The vault only keeps percentages.
+- Token numbers come from Claude Code's logs on this PC. Those logs don't say which account ran a session, so they add both accounts together and don't include chats on claude.ai.
+- Your two accounts share the same skills folder on this PC, so a skill made on one is there for the other at its next session.
 
 ## Backups and getting things back
 

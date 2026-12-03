@@ -26,6 +26,7 @@ Pulled by Claude from the session logs of EMX Crossfire RBX and EMX Freebuild RB
 - Mesh and model generation only works in Edit mode ("only from the server" error during a playtest).
 - `HttpRbxApiService` and inventory APIs are blocked from MCP Luau; to find your uploaded assets' ids use the MCP's **search_asset with scope "user"**.
 - Studio can't save DataStores without API access turned on for the place; Freebuild uses a small local helper (`tools/settings_helper.py` on 127.0.0.1) so settings survive in Studio.
+- **`Humanoid.Died` never fires for a Humanoid killed in the frame it spawned** (EMX Script Designer, 2026-11-03). Handle death once through `Died` or `HealthChanged` reaching 0. Found by a Studio Run-mode test; see EMX Script Designer.
 
 ## Assets and the Creator Store
 

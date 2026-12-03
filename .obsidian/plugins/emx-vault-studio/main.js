@@ -18,6 +18,8 @@ var require_constants = __commonJS({
     var DECISIONS2 = "evs-decisions";
     var PROJECTS2 = "evs-projects";
     var GUIDE2 = "evs-guide";
+    var CLAUDE_HUB2 = "evs-claude-hub";
+    var SKILLS_GRAPH = "@skills";
     var LOOK_KEYS2 = [
       "bg",
       "panel",
@@ -224,6 +226,8 @@ var require_constants = __commonJS({
       backup: { on: true, minutes: 10, push: true },
       // where the workshop CLI lives (empty: the default, C:/EMX/Workshop/bin/workshop.cjs)
       workshop: { bin: "" },
+      // the Claude hub: account names only (sign-ins stay in each page's own browser storage), and automatic skill versions
+      claudeHub: { accounts: [], autoVersions: true },
       // project types: whether the starters have been written into _system
       types: { seeded: 0 },
       // automations: all on or off, whether the starter rules were written, when each schedule last ran, the day the vault last opened
@@ -333,7 +337,7 @@ void main(){
       ["Hacker red", "#ff2e4d", "#ffb3c0"],
       ["Gold", "#e8b84a", "#fff0b3"]
     ];
-    module2.exports = { VIEW: VIEW2, PANEL: PANEL2, MISSION: MISSION2, TIMELINE: TIMELINE2, TASKS: TASKS2, RECAP: RECAP2, DECISIONS: DECISIONS2, PROJECTS: PROJECTS2, GUIDE: GUIDE2, LOOK_KEYS: LOOK_KEYS2, GRAPH_LOOK_KEYS: GRAPH_LOOK_KEYS2, FONTS, PRESETS: PRESETS2, DEFAULTS: DEFAULTS2, STAGES, PROJECT_COLORS: PROJECT_COLORS2, BUILTIN_BGS, QUICK_THEMES };
+    module2.exports = { VIEW: VIEW2, PANEL: PANEL2, MISSION: MISSION2, TIMELINE: TIMELINE2, TASKS: TASKS2, RECAP: RECAP2, DECISIONS: DECISIONS2, PROJECTS: PROJECTS2, GUIDE: GUIDE2, CLAUDE_HUB: CLAUDE_HUB2, SKILLS_GRAPH, LOOK_KEYS: LOOK_KEYS2, GRAPH_LOOK_KEYS: GRAPH_LOOK_KEYS2, FONTS, PRESETS: PRESETS2, DEFAULTS: DEFAULTS2, STAGES, PROJECT_COLORS: PROJECT_COLORS2, BUILTIN_BGS, QUICK_THEMES };
   }
 });
 
@@ -10471,6 +10475,388 @@ var require_backgrounds = __commonJS({
   }
 });
 
+// src/core/claudehub.js
+var require_claudehub = __commonJS({
+  "src/core/claudehub.js"(exports2, module2) {
+    "use strict";
+    var DAY = 864e5;
+    function parseFrontmatter(text) {
+      const out = {};
+      const m = /^﻿?---\r?\n([\s\S]*?)\r?\n---/.exec(String(text || ""));
+      if (!m) return out;
+      const lines = m[1].split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const kv = /^([A-Za-z][\w-]*):\s*(.*)$/.exec(lines[i]);
+        if (!kv) continue;
+        let v = kv[2].trim();
+        if (/^[>|][+-]?$/.test(v)) {
+          const parts = [];
+          while (i + 1 < lines.length && (/^\s/.test(lines[i + 1]) || !lines[i + 1].trim())) parts.push(lines[++i].trim());
+          v = parts.join(" ").trim();
+        } else if (/^".*"$/.test(v)) {
+          v = v.slice(1, -1).replace(/\\(["\\])/g, "$1");
+        } else if (/^'.*'$/.test(v)) {
+          v = v.slice(1, -1).replace(/''/g, "'");
+        }
+        out[kv[1]] = v;
+      }
+      return out;
+    }
+    var validSkillName = (name) => /^[a-z0-9]+(-[a-z0-9]+)*$/.test(String(name || "")) && String(name).length <= 64;
+    function skillProblems({ folder, header = {}, lines = 0 }) {
+      const out = [];
+      if (!header.name) out.push("No name in the header");
+      else if (folder && header.name !== folder) out.push(`The header's name (${header.name}) differs from its folder (${folder})`);
+      if (!header.description) out.push("No description, so Claude won't know when to use it");
+      else if (header.description.length < 40) out.push("Description is very short, so Claude may not pick it up");
+      else if (header.description.length > 1024) out.push("Description is over 1024 characters and may be cut off");
+      if (lines > 500) out.push(`SKILL.md is ${lines} lines: move detail into reference files`);
+      return out;
+    }
+    var FAMILIES = [
+      [/^emx-/, "EMX"],
+      [/^(vault-|workshop$|session-handoff$)/, "Vault and Workshop"],
+      [/^(obsidian-|json-canvas$)/, "Obsidian"],
+      [/^(hyperframes|general-video$|motion-graphics$|media-use$|product-launch-video$|reanimate$)/, "Video"],
+      [/roblox/, "Roblox"]
+    ];
+    function familyOf(skill) {
+      if (skill.source === "plugin") return skill.plugin;
+      if (skill.source === "synced") return "Synced from claude.ai";
+      const hit = FAMILIES.find(([re]) => re.test(skill.name));
+      return hit ? hit[1] : "Personal";
+    }
+    function skillMentions(text, others, self) {
+      const low = String(text || "").toLowerCase();
+      const out = [];
+      for (const o of others) {
+        if (o === self || !o.includes("-")) continue;
+        let at = low.indexOf(o);
+        while (at >= 0) {
+          const before = low[at - 1] || " ", after = low[at + o.length] || " ";
+          if (!/[a-z0-9-]/.test(before) && !/[a-z0-9-]/.test(after)) {
+            out.push(o);
+            break;
+          }
+          at = low.indexOf(o, at + 1);
+        }
+      }
+      return out;
+    }
+    function upgradePrompt(skill, stats) {
+      const lines = [`Use the skill-creator skill to upgrade my "${skill.name}" skill at ${skill.dir}.`];
+      if (stats) lines.push(`How it's used on this PC: ${stats.count} calls, last ${stats.last ? new Date(stats.last).toISOString().slice(0, 10) : "never"}${stats.projects.length ? `, mostly in ${stats.projects.slice(0, 3).map((p) => p.name).join(", ")}` : ""}.`);
+      if (skill.problems && skill.problems.length) lines.push(`Known problems: ${skill.problems.join("; ")}.`);
+      lines.push("Read the whole skill first, keep what works, and tell me what you changed and how you tested it. Vault Studio keeps earlier versions, so I can restore one if needed.");
+      return lines.join("\n");
+    }
+    var pad = (n) => String(n).padStart(2, "0");
+    var hourKey = (ms) => {
+      const d = new Date(ms);
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}`;
+    };
+    var hourStart = (key) => new Date(Number(key.slice(0, 4)), Number(key.slice(5, 7)) - 1, Number(key.slice(8, 10)), Number(key.slice(11, 13))).getTime();
+    function hashId(s) {
+      let h = 2166136261;
+      for (let i = 0; i < s.length; i++) {
+        h ^= s.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      return h >>> 0;
+    }
+    function projectOf(cwd) {
+      const c = String(cwd || "");
+      if (!c) return "Unknown";
+      if (/scratch-workspaces/i.test(c)) return "No folder";
+      const m = /[\\/]Workshop[\\/]projects[\\/]([^\\/]+)/i.exec(c);
+      if (m) return m[1];
+      return c.split(/[\\/]/).filter(Boolean).pop() || "Unknown";
+    }
+    var worthParsing = (line) => line.includes('"usage"') || line.includes('"name":"Skill"') || line.includes("<command-name>");
+    function parseLogLine(line) {
+      if (!worthParsing(line)) return null;
+      let o;
+      try {
+        o = JSON.parse(line);
+      } catch (e) {
+        return null;
+      }
+      const ts = Date.parse(o.timestamp);
+      if (!ts) return null;
+      const project = projectOf(o.cwd), out = { ts, project, tokens: null, skills: [] };
+      const msg = o.message;
+      if (!msg) return null;
+      if (o.type === "assistant" && msg.usage && msg.id && msg.model !== "<synthetic>") {
+        const u = msg.usage;
+        out.tokens = { id: msg.id, model: msg.model || "unknown", input: u.input_tokens || 0, output: u.output_tokens || 0, cacheWrite: u.cache_creation_input_tokens || 0, cacheRead: u.cache_read_input_tokens || 0 };
+      }
+      if (o.type === "assistant" && Array.isArray(msg.content)) {
+        for (const b of msg.content) {
+          if (b && b.type === "tool_use" && b.name === "Skill" && b.input && b.input.skill) out.skills.push({ id: b.id || `${o.uuid}:${b.input.skill}`, name: String(b.input.skill).replace(/^\//, ""), via: "claude" });
+        }
+      }
+      if (o.type === "user") {
+        const text = typeof msg.content === "string" ? msg.content : Array.isArray(msg.content) ? msg.content.map((b) => b && b.text || "").join(" ") : "";
+        const c = /<command-name>\/?([^<\s]+)<\/command-name>/.exec(text);
+        if (c && o.uuid) out.skills.push({ id: o.uuid, name: c[1], via: "you" });
+      }
+      return out.tokens || out.skills.length ? out : null;
+    }
+    function emptyCache() {
+      return { v: 1, files: {}, seen: [], hours: {}, skills: [] };
+    }
+    function addParsed(cache, seen, p) {
+      if (p.tokens) {
+        const h = hashId(p.tokens.id);
+        if (!seen.has(h)) {
+          seen.add(h);
+          const key = `${hourKey(p.ts)}|${p.project}|${p.tokens.model}`;
+          const row = cache.hours[key] || (cache.hours[key] = [0, 0, 0, 0, 0]);
+          row[0] += p.tokens.input;
+          row[1] += p.tokens.output;
+          row[2] += p.tokens.cacheWrite;
+          row[3] += p.tokens.cacheRead;
+          row[4] += 1;
+        }
+      }
+      for (const s of p.skills) {
+        const h = hashId(s.id);
+        if (seen.has(h)) continue;
+        seen.add(h);
+        cache.skills.push([s.name, p.ts, p.project, s.via]);
+      }
+    }
+    var spent = (r) => r[0] + r[1] + r[2];
+    function rollup(hours, { from = 0, to = Infinity, project = null, size = "day" } = {}) {
+      const t = { input: 0, output: 0, cacheWrite: 0, cacheRead: 0, messages: 0, tokens: 0 };
+      const projects = /* @__PURE__ */ new Map(), models = /* @__PURE__ */ new Map(), buckets = /* @__PURE__ */ new Map();
+      const bucketOf = (ms) => {
+        const d = new Date(ms);
+        if (size === "hour") return new Date(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours()).getTime();
+        const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+        if (size === "day") return dayStart;
+        return dayStart - (d.getDay() + 6) % 7 * DAY;
+      };
+      for (const [key, row] of Object.entries(hours || {})) {
+        const [hour, proj, model] = key.split("|");
+        const at = hourStart(hour);
+        if (at + 36e5 <= from || at > to || project && proj !== project) continue;
+        const n = spent(row);
+        t.input += row[0];
+        t.output += row[1];
+        t.cacheWrite += row[2];
+        t.cacheRead += row[3];
+        t.messages += row[4];
+        t.tokens += n;
+        projects.set(proj, (projects.get(proj) || 0) + n);
+        models.set(model, (models.get(model) || 0) + n);
+        const b = bucketOf(at);
+        buckets.set(b, (buckets.get(b) || 0) + n);
+      }
+      const top = (m) => Array.from(m, ([name, tokens]) => ({ name, tokens })).sort((a, b) => b.tokens - a.tokens);
+      const series = Array.from(buckets, ([x, y]) => ({ x, y })).sort((a, b) => a.x - b.x);
+      return { totals: t, projects: top(projects), models: top(models), series: fillGaps(series, size, from, to) };
+    }
+    function fillGaps(series, size, from, to) {
+      const next = (x) => {
+        const d = new Date(x);
+        if (size === "hour") return x + 36e5;
+        return new Date(d.getFullYear(), d.getMonth(), d.getDate() + (size === "day" ? 1 : 7)).getTime();
+      };
+      if (!series.length) return [];
+      const start = from > 0 && Number.isFinite(from) ? Math.min(series[0].x, alignStart(from, size)) : series[0].x;
+      const end = Number.isFinite(to) ? Math.max(series[series.length - 1].x, alignStart(to, size)) : series[series.length - 1].x;
+      const have = new Map(series.map((p) => [p.x, p.y]));
+      const out = [];
+      for (let x = start, guard = 0; x <= end && guard < 5e3; x = next(x), guard++) out.push({ x, y: have.get(x) || 0 });
+      return out;
+    }
+    function alignStart(ms, size) {
+      const d = new Date(ms);
+      if (size === "hour") return new Date(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours()).getTime();
+      const day = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+      return size === "day" ? day : day - (d.getDay() + 6) % 7 * DAY;
+    }
+    function usageRange(kind, now = Date.now()) {
+      if (kind === "5h") return { from: now - 5 * 36e5, to: now, size: "hour", label: "last 5 hours" };
+      if (kind === "day") return { from: now - DAY, to: now, size: "hour", label: "last 24 hours" };
+      if (kind === "week") return { from: now - 7 * DAY, to: now, size: "day", label: "last 7 days" };
+      if (kind === "month") return { from: now - 30 * DAY, to: now, size: "day", label: "last 30 days" };
+      return { from: 0, to: Infinity, size: "week", label: "lifetime" };
+    }
+    function skillStats(events, ids, now = Date.now()) {
+      const names = new Set(ids);
+      const projects = /* @__PURE__ */ new Map(), weeks = new Array(12).fill(0);
+      let count = 0, last = 0, byYou = 0;
+      for (const [name, ts, project, via] of events || []) {
+        if (!names.has(name)) continue;
+        count++;
+        if (via === "you") byYou++;
+        if (ts > last) last = ts;
+        projects.set(project, (projects.get(project) || 0) + 1);
+        const w = Math.floor((now - ts) / (7 * DAY));
+        if (w >= 0 && w < 12) weeks[11 - w]++;
+      }
+      return { count, last, byYou, weeks, projects: Array.from(projects, ([name, n]) => ({ name, n })).sort((a, b) => b.n - a.n) };
+    }
+    function skillGraph(skills, events, now = Date.now()) {
+      const asFile = (s) => ({ path: `@skill/${s.id}`, basename: s.name, skillId: s.id, stat: { mtime: s.mtime } });
+      const groups = /* @__PURE__ */ new Map(), degree = /* @__PURE__ */ new Map(), links = [];
+      const pathOf = new Map(skills.map((s) => [s.name.toLowerCase(), `@skill/${s.id}`]));
+      for (const s of skills) {
+        const f = asFile(s);
+        if (!groups.has(s.family)) groups.set(s.family, { name: s.family, root: s.source !== "personal", files: [] });
+        groups.get(s.family).files.push(f);
+        degree.set(f.path, (degree.get(f.path) || 0) + Math.min(12, skillStats(events, s.ids, now).count));
+        for (const name of s.mentions || []) {
+          const dst = pathOf.get(name);
+          if (dst && dst !== f.path) links.push([f.path, dst]);
+        }
+      }
+      const list = Array.from(groups.values());
+      for (const g of list) g.files.sort((a, b) => a.path.localeCompare(b.path));
+      list.sort((a, b) => a.root === b.root ? a.name.localeCompare(b.name) : a.root ? 1 : -1);
+      const home = { path: "@skills", basename: "Claude skills", stat: { mtime: 0 } };
+      return { home, groups: list, degree, links, count: skills.length };
+    }
+    var LIMIT_LABELS = { five_hour: "5-hour", seven_day: "Weekly", seven_day_opus: "Weekly Opus", seven_day_sonnet: "Weekly Sonnet", seven_day_oauth_apps: "Weekly apps" };
+    var clampPct = (n) => Math.max(0, Math.min(100, Number(n) || 0));
+    function parseLimits(json) {
+      const out = {};
+      if (!json || typeof json !== "object") return out;
+      for (const [key, v] of Object.entries(json)) {
+        if (!v || typeof v !== "object" || typeof v.utilization !== "number") continue;
+        out[key] = { pct: clampPct(v.utilization), label: LIMIT_LABELS[key] || key.replace(/_/g, " "), resets: v.resets_at ? Date.parse(v.resets_at) || null : null };
+      }
+      return out;
+    }
+    function parseLimitsText(text) {
+      const out = {};
+      let label = "";
+      for (const raw of String(text || "").split(/\r?\n/)) {
+        const line = raw.trim();
+        if (!line) continue;
+        const m = /(\d{1,3})\s*%\s*used/i.exec(line);
+        if (!m) {
+          if (!/^resets?\b/i.test(line) && line.length < 60) label = line;
+          continue;
+        }
+        const name = line.length > m[0].length + 2 ? line.replace(m[0], "").trim() : label;
+        let key = null;
+        if (/session|5.?hour/i.test(name)) key = "five_hour";
+        else if (/opus/i.test(name)) key = "seven_day_opus";
+        else if (/sonnet/i.test(name)) key = "seven_day_sonnet";
+        else if (/week|all models/i.test(name)) key = "seven_day";
+        if (key && !out[key]) out[key] = { pct: clampPct(m[1]), label: LIMIT_LABELS[key], resets: null };
+      }
+      return out;
+    }
+    function parsePlanSamples(json) {
+      const out = {};
+      for (const s of json && json.samples || []) {
+        if (!s || !s.org || !s.t || !s.u) continue;
+        const limits = {};
+        if (typeof s.u.fh === "number") limits.five_hour = { pct: clampPct(s.u.fh), label: LIMIT_LABELS.five_hour, resets: null };
+        if (typeof s.u.sd === "number") limits.seven_day = { pct: clampPct(s.u.sd), label: LIMIT_LABELS.seven_day, resets: null };
+        if (Object.keys(limits).length) (out[s.org] || (out[s.org] = [])).push({ ts: s.t, limits });
+      }
+      for (const list of Object.values(out)) list.sort((a, b) => a.ts - b.ts);
+      return out;
+    }
+    function mergeHistory(...lists) {
+      return lists.flat().sort((a, b) => a.ts - b.ts);
+    }
+    var plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+    function latestLimits(history, now = Date.now()) {
+      const out = {};
+      for (const h of history) for (const [k, v] of Object.entries(h.limits)) out[k] = Object.assign({}, out[k], v, { resets: v.resets || null, at: h.ts });
+      for (const [k, l] of Object.entries(out)) {
+        const window2 = k === "five_hour" ? 5 * 36e5 : 7 * DAY;
+        if (now - l.at > window2 || l.resets && l.resets <= now) Object.assign(l, { pct: 0, resets: null, wasReset: true });
+      }
+      return out;
+    }
+    function addSnapshot(history, snap, max = 5e3) {
+      const list = history.slice();
+      const last = list[list.length - 1];
+      const same = last && Object.keys(snap.limits).every((k) => last.limits[k] && last.limits[k].pct === snap.limits[k].pct);
+      if (last && same && snap.ts - last.ts < 30 * 6e4) return list;
+      list.push(snap);
+      return list.length > max ? list.slice(list.length - max) : list;
+    }
+    function canAutoRefresh({ tab, visible, modal, hovering, typing }) {
+      return tab === "usage" && visible && !modal && !hovering && !typing;
+    }
+    function fmtTokens(n) {
+      const v = Number(n) || 0;
+      const a = Math.abs(v);
+      if (a >= 1e9) return `${(v / 1e9).toFixed(a >= 1e10 ? 0 : 1)}B`;
+      if (a >= 1e6) return `${(v / 1e6).toFixed(a >= 1e7 ? 0 : 1)}M`;
+      if (a >= 1e3) return `${(v / 1e3).toFixed(a >= 1e4 ? 0 : 1)}K`;
+      return String(Math.round(v));
+    }
+    function untilText(ms, now = Date.now()) {
+      if (!ms) return "";
+      const left = ms - now;
+      if (left <= 0) return "resets soon";
+      const h = Math.floor(left / 36e5), m = Math.floor(left / 6e4) % 60;
+      if (h >= 48) return `resets in ${Math.round(h / 24)} days`;
+      return h ? `resets in ${h}h ${m}m` : `resets in ${m}m`;
+    }
+    function agoText(ms, now = Date.now()) {
+      if (!ms) return "never";
+      const s = Math.max(0, now - ms), m = Math.floor(s / 6e4), h = Math.floor(m / 60), d = Math.floor(h / 24);
+      if (m < 1) return "just now";
+      if (m < 60) return `${m}m ago`;
+      if (h < 24) return `${h}h ago`;
+      return `${d}d ago`;
+    }
+    function chartPaths(points, w, h, { maxY = null, pad: gap = 4 } = {}) {
+      if (!points || !points.length) return { line: "", area: "", coords: [] };
+      const xs = points.map((p) => p.x);
+      const lo = Math.min(...xs), hi = Math.max(...xs), top = maxY || Math.max(1, ...points.map((p) => p.y));
+      const px = (x) => hi === lo ? w / 2 : (x - lo) / (hi - lo) * w;
+      const py = (y) => h - gap - Math.min(y, top) / top * (h - gap * 2);
+      const coords = points.map((p) => ({ x: px(p.x), y: py(p.y), raw: p }));
+      const one = (n) => Number(n.toFixed(1));
+      const path = coords.length === 1 ? [{ x: 0, y: coords[0].y }, { x: w, y: coords[0].y }] : coords;
+      const line = path.map((c, i) => `${i ? "L" : "M"}${one(c.x)} ${one(c.y)}`).join(" ");
+      const area = `${line} L${one(path[path.length - 1].x)} ${h} L${one(path[0].x)} ${h} Z`;
+      return { line, area, coords };
+    }
+    module2.exports = {
+      parseFrontmatter,
+      validSkillName,
+      skillProblems,
+      familyOf,
+      skillMentions,
+      upgradePrompt,
+      hourKey,
+      hashId,
+      projectOf,
+      parseLogLine,
+      emptyCache,
+      addParsed,
+      rollup,
+      usageRange,
+      skillStats,
+      skillGraph,
+      canAutoRefresh,
+      parseLimits,
+      parseLimitsText,
+      parsePlanSamples,
+      mergeHistory,
+      latestLimits,
+      addSnapshot,
+      plural,
+      fmtTokens,
+      untilText,
+      agoText,
+      chartPaths
+    };
+  }
+});
+
 // src/core/space.js
 var require_space = __commonJS({
   "src/core/space.js"(exports2, module2) {
@@ -10528,7 +10914,8 @@ var require_graph = __commonJS({
   "src/views/graph.js"(exports2, module2) {
     "use strict";
     var { ItemView, Notice: Notice2, Menu, setIcon: setIcon2 } = require("obsidian");
-    var { VIEW: VIEW2 } = require_constants();
+    var { VIEW: VIEW2, SKILLS_GRAPH } = require_constants();
+    var { skillGraph } = require_claudehub();
     var { notePaths } = require_types();
     var { rgba: rgba2, mix: mix2, hash: hash2, rng, lerp, qpt, qnormal, fontFamily: fontFamily2 } = require_util();
     var { camera, plane, onRing, dragTurn, easeInOut } = require_space();
@@ -10563,6 +10950,7 @@ var require_graph = __commonJS({
         return VIEW2;
       }
       getDisplayText() {
+        if (this.project === SKILLS_GRAPH) return "Graph: Claude skills";
         const p = this.scoped();
         return p ? `Graph: ${p.name}` : this.plugin.settings.graph.title || "Neural graph";
       }
@@ -10582,7 +10970,7 @@ var require_graph = __commonJS({
         if (this.titleEl) this.titleEl.setText(this.getDisplayText());
       }
       scoped() {
-        if (!this.project) return null;
+        if (!this.project || this.project === SKILLS_GRAPH) return null;
         const known = (this.plugin.store.cache || []).find((p) => p.path === this.project);
         if (known) return known;
         const name = this.project.split("/").pop(), n = notePaths(this.project, name, null);
@@ -10652,6 +11040,7 @@ var require_graph = __commonJS({
       }
       // notes grouped into branches: project folders under Games/Tools/Archive, else the top folder
       buildModel() {
+        if (this.project === SKILLS_GRAPH) return skillGraph(this.plugin.skills.list(), this.plugin.claudeUsage.load().skills);
         const g = this.plugin.settings.graph;
         const roots = new Set(String(g.rootFolders).split(",").map((x) => x.trim().toLowerCase()).filter(Boolean));
         const proj = this.scoped();
@@ -11444,14 +11833,14 @@ var require_graph = __commonJS({
           ctx.textAlign = "left";
           ctx.font = `600 13px ${head}`;
           ctx.fillStyle = c.text;
-          ctx.fillText(((this.scoped() || {}).name || g.homeLabel || "Home").toUpperCase(), hp.x + 18, hp.y);
+          ctx.fillText(((this.project === SKILLS_GRAPH ? { name: "Claude skills" } : this.scoped() || {}).name || g.homeLabel || "Home").toUpperCase(), hp.x + 18, hp.y);
         }
         ctx.restore();
         ctx.textAlign = "center";
         ctx.font = `500 11px ${head}`;
         ctx.fillStyle = rgba2(c.text, 0.7);
         const realm = g.realm && g.realm !== "Gold Tree" ? `  \xB7  ${g.realm.toUpperCase()}` : "";
-        const footer = `${this.model.count} NOTES  \xB7  ${this.model.links.length} LINKS  \xB7  ${this.model.groups.length} BRANCHES${realm}`;
+        const footer = `${this.model.count} ${this.project === SKILLS_GRAPH ? "SKILLS" : "NOTES"}  \xB7${this.model.links.length} LINKS  \xB7  ${this.model.groups.length} BRANCHES${realm}`;
         ctx.fillText(footer, w / 2, h - 44);
         if ("letterSpacing" in ctx) ctx.letterSpacing = "0px";
         this.drawn = sc.nodes;
@@ -11523,6 +11912,7 @@ var require_graph = __commonJS({
       onClick(e) {
         if (this.dragMoved) return;
         const { best } = this.pick(e);
+        if (best && this.project === SKILLS_GRAPH) return this.plugin.openClaudeHub({ tab: "skills", selected: best.file.skillId || null });
         if (best) this.app.workspace.getLeaf(e.ctrlKey || e.metaKey ? "split" : "tab").openFile(best.file);
       }
       // zoom toward a screen point, keeping that point still
@@ -12321,6 +12711,7 @@ var require_guide = __commonJS({
       "Open EMX control panel": "The control panel: looks, backgrounds, project colors and icons, graph shape and motion, navigation and how-to.",
       "Open Workshop tasks": "A project's Workshop task board: add, queue, play, block and note tasks, tick the stage checklist. Done stays in your terminal.",
       "Open recap": "What happened in a day, week, month or any dates: numbers with the change from before, insights, a timeline, and every session, commit, playtest and decision.",
+      "Claude hub": "Every Claude skill as cards, a tree or the neural graph in any realm, with how each gets used, versions you can restore, and your accounts' 5-hour, weekly and lifetime usage as filling charts.",
       "Open decisions": "Decision intelligence: every decision and hub rule, which may need a review, conflicts found in notes and tasks, Claude's suggestions.",
       Projects: "The Projects manager: every project (rename, move, archive, duplicate, relate, pin, open in Holo), project types, categories, automations and the asset library.",
       "New project": "The Project Creator: pick a kind of project, name it, see every step it will take, then it's set up in the vault, Workshop and GitHub.",
@@ -12611,9 +13002,1132 @@ ${entry}`);
   }
 });
 
+// src/data/skills.js
+var require_skills = __commonJS({
+  "src/data/skills.js"(exports2, module2) {
+    "use strict";
+    var { parseFrontmatter, validSkillName, skillProblems, familyOf, skillMentions } = require_claudehub();
+    var EXCLUDE = ["synced/", "*-workspace/", "node_modules/", ".git", "*.log"].join("\n") + "\n";
+    var SkillLibrary2 = class {
+      // opts.home swaps the home folder and opts.exec swaps git, for tests
+      constructor(plugin, opts = {}) {
+        this.plugin = plugin;
+        this.homeDir = opts.home || null;
+        this.execImpl = opts.exec || null;
+        this.cache = null;
+        this.queue = Promise.resolve();
+      }
+      get paths() {
+        const path = require("path");
+        const home = this.homeDir || require("os").homedir();
+        const claude = path.join(home, ".claude");
+        return { claude, skills: path.join(claude, "skills"), plugins: path.join(claude, "plugins", "installed_plugins.json"), history: path.join(claude, "skills-history.git") };
+      }
+      // ---- reading ----
+      readSkill(dir, base) {
+        const fs = require("fs"), path = require("path");
+        const file = path.join(dir, "SKILL.md");
+        let text, stat;
+        try {
+          stat = fs.statSync(file);
+          text = fs.readFileSync(file, "utf8");
+        } catch (e) {
+          return null;
+        }
+        const folder = path.basename(dir), header = parseFrontmatter(text);
+        const name = header.name || folder;
+        return Object.assign({ name, folder, dir, file, description: header.description || "", header, text, mtime: stat.mtimeMs, lines: text.split("\n").length, problems: skillProblems({ folder, header, lines: text.split("\n").length }) }, base);
+      }
+      folders(dir) {
+        const fs = require("fs"), path = require("path");
+        try {
+          return fs.readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory() || d.isSymbolicLink()).map((d) => path.join(dir, d.name));
+        } catch (e) {
+          return [];
+        }
+      }
+      list({ fresh = false } = {}) {
+        if (this.cache && !fresh) return this.cache;
+        const fs = require("fs"), path = require("path");
+        const p = this.paths, out = [];
+        for (const dir of this.folders(p.skills)) {
+          if (path.basename(dir) === "synced") continue;
+          const s = this.readSkill(dir, { source: "personal", plugin: null, editable: true });
+          if (s) out.push(Object.assign(s, { id: s.name, ids: [s.name] }));
+        }
+        for (const bucket of this.folders(path.join(p.skills, "synced"))) {
+          let manifest = {};
+          try {
+            manifest = JSON.parse(fs.readFileSync(path.join(bucket, "manifest.json"), "utf8"));
+          } catch (e) {
+          }
+          const known = new Map((manifest.skills || []).map((x) => [x.name, x]));
+          for (const dir of this.folders(bucket)) {
+            const s = this.readSkill(dir, { source: "synced", plugin: null, editable: false });
+            if (!s || out.some((x) => x.id === `anthropic-skills:${s.name}`)) continue;
+            const info = known.get(s.name);
+            out.push(Object.assign(s, { id: `anthropic-skills:${s.name}`, ids: [`anthropic-skills:${s.name}`, s.name], origin: info && info.source || "" }));
+          }
+        }
+        let installed = {};
+        try {
+          installed = JSON.parse(fs.readFileSync(p.plugins, "utf8")).plugins || {};
+        } catch (e) {
+        }
+        for (const [key, value] of Object.entries(installed)) {
+          const plugin = key.split("@")[0];
+          const rec = Array.isArray(value) ? value[0] : value;
+          if (!rec || !rec.installPath) continue;
+          for (const dir of this.folders(path.join(rec.installPath, "skills"))) {
+            const s = this.readSkill(dir, { source: "plugin", plugin, version: rec.version, editable: false });
+            if (s) out.push(Object.assign(s, { id: `${plugin}:${s.name}`, ids: [`${plugin}:${s.name}`] }));
+          }
+        }
+        for (const bucket of this.folders(path.join(path.dirname(p.plugins), "synced"))) {
+          for (const folder of this.folders(bucket)) {
+            let info = {};
+            try {
+              info = JSON.parse(fs.readFileSync(path.join(folder, ".claude-plugin", "plugin.json"), "utf8"));
+            } catch (e) {
+            }
+            const plugin = info.name || path.basename(folder);
+            for (const dir of this.folders(path.join(folder, "skills"))) {
+              const s = this.readSkill(dir, { source: "plugin", plugin, version: info.version, editable: false });
+              if (s && !out.some((x) => x.id === `${plugin}:${s.name}`)) out.push(Object.assign(s, { id: `${plugin}:${s.name}`, ids: [`${plugin}:${s.name}`] }));
+            }
+          }
+        }
+        const names = out.map((s) => s.name.toLowerCase());
+        for (const s of out) {
+          s.family = familyOf(s);
+          s.mentions = skillMentions(s.text, names, s.name.toLowerCase());
+          delete s.text;
+        }
+        out.sort((a, b) => a.name.localeCompare(b.name));
+        this.cache = out;
+        return out;
+      }
+      byId(id) {
+        return this.list().find((s) => s.id === id) || null;
+      }
+      readText(skill) {
+        return require("fs").readFileSync(skill.file, "utf8");
+      }
+      // ---- changing personal skills (each saves what was there first) ----
+      // mtime is the file's time when you opened it: another session saving since then stops the save
+      async save(skill, text, { mtime = null, force = false } = {}) {
+        if (!skill.editable) throw new Error("Only personal skills can be edited here");
+        const fs = require("fs");
+        const now = fs.statSync(skill.file).mtimeMs;
+        if (!force && mtime && Math.abs(now - mtime) > 1) {
+          const e = new Error("Another session changed this skill after you opened it");
+          e.code = "CHANGED";
+          throw e;
+        }
+        await this.snapshot(`before editing ${skill.name}`);
+        fs.writeFileSync(skill.file, text);
+        this.cache = null;
+        await this.snapshot(`edited ${skill.name}`);
+      }
+      async create(name, description) {
+        if (!validSkillName(name)) throw new Error("Use lowercase letters, numbers and hyphens only");
+        if (!description || description.trim().length < 40) throw new Error("Describe when Claude should use it, in at least a sentence");
+        const fs = require("fs"), path = require("path");
+        const dir = path.join(this.paths.skills, name);
+        if (fs.existsSync(dir)) throw new Error(`${name} already exists`);
+        fs.mkdirSync(dir, { recursive: true });
+        const line = description.trim().replace(/\s+/g, " ").replace(/"/g, '\\"');
+        fs.writeFileSync(path.join(dir, "SKILL.md"), `---
+name: ${name}
+description: "${line}"
+---
+
+# ${name}
+
+## When to use
+
+## What to do
+
+1. 
+`);
+        this.cache = null;
+        await this.snapshot(`created ${name}`);
+        return this.byId(name);
+      }
+      // ---- version history ----
+      exec(args) {
+        if (this.execImpl) return this.execImpl(args);
+        const { execFile } = require("child_process");
+        const p = this.paths;
+        return new Promise((resolve, reject) => {
+          execFile("git", [`--git-dir=${p.history}`, `--work-tree=${p.skills}`, "-c", "user.name=EMX Vault Studio", "-c", "user.email=vault-studio@localhost", "-c", "core.autocrlf=false", "-c", "core.quotepath=false", ...args], { cwd: p.skills, windowsHide: true, maxBuffer: 32 * 1024 * 1024 }, (err, stdout, stderr) => {
+            if (err) {
+              err.stderr = stderr;
+              return reject(err);
+            }
+            resolve(stdout);
+          });
+        });
+      }
+      async ensureHistory() {
+        const fs = require("fs"), path = require("path");
+        const p = this.paths;
+        if (!fs.existsSync(path.join(p.history, "HEAD"))) {
+          await this.exec(["init", "--quiet"]);
+          await this.exec(["config", "core.bare", "false"]);
+        }
+        const exclude = path.join(p.history, "info", "exclude");
+        fs.mkdirSync(path.dirname(exclude), { recursive: true });
+        fs.writeFileSync(exclude, EXCLUDE);
+      }
+      // one at a time: two saves must not run git over each other
+      serial(fn) {
+        const run = this.queue.then(fn, fn);
+        this.queue = run.catch(() => {
+        });
+        return run;
+      }
+      // saves whatever changed as a new version; returns the skills it touched
+      snapshot(note = "") {
+        return this.serial(async () => {
+          await this.ensureHistory();
+          await this.exec(["add", "-A"]);
+          const names = (await this.exec(["diff", "--cached", "--name-only"])).split("\n").filter(Boolean);
+          if (!names.length) return [];
+          const touched = Array.from(new Set(names.map((n) => n.split("/")[0])));
+          await this.exec(["commit", "--quiet", "--no-gpg-sign", "--no-verify", "-m", note || `changed ${touched.slice(0, 6).join(", ")}${touched.length > 6 ? ` and ${touched.length - 6} more` : ""}`]);
+          return touched;
+        });
+      }
+      // newest first
+      async history(skill) {
+        if (!skill.editable) return [];
+        const fs = require("fs"), path = require("path");
+        if (!fs.existsSync(path.join(this.paths.history, "HEAD"))) return [];
+        let out = "";
+        try {
+          out = await this.exec(["log", "--format=%H|%at|%s", "-n", "50", "--", `${skill.folder}/`]);
+        } catch (e) {
+          return [];
+        }
+        return out.split("\n").filter(Boolean).map((line) => {
+          const [hash2, at, ...rest] = line.split("|");
+          return { hash: hash2, at: Number(at) * 1e3, note: rest.join("|") };
+        });
+      }
+      // puts a skill back as it was; what's there now is saved first, so a restore can itself be undone
+      async restore(skill, hash2) {
+        if (!skill.editable) throw new Error("Only personal skills can be restored here");
+        if (!/^[0-9a-f]{7,40}$/.test(hash2)) throw new Error("Unknown version");
+        await this.snapshot(`before restoring ${skill.name}`);
+        await this.serial(() => this.exec(["restore", `--source=${hash2}`, "--staged", "--worktree", "--", `${skill.folder}/`]));
+        this.cache = null;
+        await this.snapshot(`restored ${skill.name} to ${hash2.slice(0, 7)}`);
+      }
+    };
+    module2.exports = { SkillLibrary: SkillLibrary2 };
+  }
+});
+
+// src/data/claudeusage.js
+var require_claudeusage = __commonJS({
+  "src/data/claudeusage.js"(exports2, module2) {
+    "use strict";
+    var { emptyCache, parseLogLine, addParsed, parseLimits, parseLimitsText, parsePlanSamples, mergeHistory, addSnapshot } = require_claudehub();
+    var USAGE_URL = "https://claude.ai/settings/usage";
+    var CHUNK = 1024 * 1024;
+    var NEWLINE = 10;
+    var READER = `(async () => {
+	const out = { url: location.href, loggedOut: /\\/login/.test(location.pathname) };
+	try {
+		const o = await fetch("/api/organizations", { credentials: "include" });
+		if (o.status === 401 || o.status === 403) out.loggedOut = true;
+		if (o.ok) {
+			const list = await o.json();
+			const org = (list || []).find((x) => (x.capabilities || []).includes("chat")) || (list || [])[0];
+			if (org) {
+				out.plan = org.rate_limit_tier || "";
+				const u = await fetch("/api/organizations/" + org.uuid + "/usage", { credentials: "include" });
+				if (u.ok) out.usage = await u.json();
+			}
+		}
+	} catch (e) { out.error = String(e); }
+	out.text = out.usage ? "" : document.body.innerText.slice(0, 6000);
+	return out;
+})()`;
+    function readReport(report) {
+      if (!report) return { status: "error", limits: {} };
+      const limits = Object.keys(parseLimits(report.usage)).length ? parseLimits(report.usage) : parseLimitsText(report.text);
+      if (Object.keys(limits).length) return { status: "ok", limits, plan: report.plan || "" };
+      return { status: report.loggedOut ? "login" : "unread", limits: {} };
+    }
+    var ClaudeUsage2 = class {
+      // opts.home swaps the home folder, for tests and for scanning outside Obsidian
+      constructor(plugin, opts = {}) {
+        this.plugin = plugin;
+        this.homeDir = opts.home || null;
+        this.localData = opts.localData || null;
+        this.cache = null;
+        this.limits = null;
+        this.scanning = null;
+        this.progress = null;
+        this.listeners = /* @__PURE__ */ new Set();
+      }
+      get paths() {
+        const path = require("path");
+        const home = this.homeDir || require("os").homedir();
+        const dir = path.join(home, ".claude", "emx-studio");
+        return { logs: path.join(home, ".claude", "projects"), dir, cache: path.join(dir, "usage-cache.json"), limits: path.join(dir, "account-limits.json") };
+      }
+      notify() {
+        for (const fn of this.listeners) fn();
+      }
+      readJson(file, fallback) {
+        try {
+          return JSON.parse(require("fs").readFileSync(file, "utf8"));
+        } catch (e) {
+          return fallback;
+        }
+      }
+      // written beside, then swapped in, so a crash never leaves half a file
+      writeJson(file, value) {
+        const fs = require("fs");
+        fs.mkdirSync(require("path").dirname(file), { recursive: true });
+        fs.writeFileSync(`${file}.tmp`, JSON.stringify(value));
+        fs.renameSync(`${file}.tmp`, file);
+      }
+      load() {
+        if (!this.cache) this.cache = this.readJson(this.paths.cache, null) || emptyCache();
+        return this.cache;
+      }
+      logFiles(dir = this.paths.logs, out = []) {
+        const fs = require("fs"), path = require("path");
+        let list = [];
+        try {
+          list = fs.readdirSync(dir, { withFileTypes: true });
+        } catch (e) {
+          return out;
+        }
+        for (const d of list) {
+          const full = path.join(dir, d.name);
+          if (d.isDirectory()) this.logFiles(full, out);
+          else if (d.name.endsWith(".jsonl")) out.push(full);
+        }
+        return out;
+      }
+      // reads a log from where it was left, whole lines only; returns where to start next time
+      async readFrom(file, offset, onLine) {
+        const fs = require("fs");
+        const fh = await fs.promises.open(file, "r");
+        let at = offset, carry = null;
+        try {
+          for (; ; ) {
+            const buf = Buffer.allocUnsafe(CHUNK);
+            const { bytesRead } = await fh.read(buf, 0, CHUNK, at + (carry ? carry.length : 0));
+            if (!bytesRead) break;
+            const data = carry ? Buffer.concat([carry, buf.subarray(0, bytesRead)]) : buf.subarray(0, bytesRead);
+            let start = 0, nl;
+            while ((nl = data.indexOf(NEWLINE, start)) >= 0) {
+              onLine(data.toString("utf8", start, nl));
+              start = nl + 1;
+            }
+            at += start;
+            carry = start < data.length ? Buffer.from(data.subarray(start)) : null;
+            await new Promise((r) => setTimeout(r, 0));
+          }
+        } finally {
+          await fh.close();
+        }
+        return at;
+      }
+      // reads only what's new since last time; safe to call any time
+      scan() {
+        if (this.scanning) return this.scanning;
+        this.scanning = this.runScan().finally(() => {
+          this.scanning = null;
+          this.progress = null;
+          this.notify();
+        });
+        return this.scanning;
+      }
+      async runScan() {
+        const fs = require("fs");
+        const cache = this.load();
+        const seen = new Set(cache.seen);
+        const files = this.logFiles();
+        const todo = [];
+        for (const f of files) {
+          let size = 0;
+          try {
+            size = fs.statSync(f).size;
+          } catch (e) {
+            continue;
+          }
+          const known = cache.files[f];
+          if (!known || known.offset < size) todo.push({ f, size, from: known && known.offset <= size ? known.offset : 0 });
+          else if (known.offset > size) todo.push({ f, size, from: 0 });
+        }
+        const total = todo.reduce((n, t) => n + t.size - t.from, 0);
+        let done = 0, sinceSave = 0;
+        for (const t of todo) {
+          this.progress = { done, total };
+          this.notify();
+          try {
+            const end = await this.readFrom(t.f, t.from, (line) => {
+              const p = parseLogLine(line);
+              if (p) addParsed(cache, seen, p);
+            });
+            cache.files[t.f] = { offset: end };
+          } catch (e) {
+            continue;
+          }
+          done += t.size - t.from;
+          sinceSave += t.size - t.from;
+          if (sinceSave > 256 * 1024 * 1024) {
+            sinceSave = 0;
+            cache.seen = Array.from(seen);
+            this.writeJson(this.paths.cache, cache);
+          }
+        }
+        cache.seen = Array.from(seen);
+        cache.scanned = Date.now();
+        if (todo.length) this.writeJson(this.paths.cache, cache);
+        return cache;
+      }
+      // ---- account limits ----
+      limitsFile() {
+        if (!this.limits) this.limits = this.readJson(this.paths.limits, {});
+        return this.limits;
+      }
+      // every copy of the desktop app's usage record on this PC, per account
+      planHistory() {
+        const fs = require("fs"), path = require("path");
+        const root = this.localData || process.env.LOCALAPPDATA || path.join(this.homeDir || require("os").homedir(), "AppData", "Local");
+        const out = {};
+        let dirs = [];
+        try {
+          dirs = fs.readdirSync(path.join(root, "Claude-Data"));
+        } catch (e) {
+          return out;
+        }
+        for (const d of dirs) {
+          const found = parsePlanSamples(this.readJson(path.join(root, "Claude-Data", d, "plan-usage-history.json"), null));
+          for (const [org, list] of Object.entries(found)) out[org] = mergeHistory(out[org] || [], list);
+        }
+        return out;
+      }
+      history(accountId) {
+        return mergeHistory(this.planHistory()[accountId] || [], this.limitsFile()[accountId] || []);
+      }
+      // keeps what one account's page reported; numbers only
+      record(accountId, report, now = Date.now()) {
+        const read = readReport(report);
+        if (read.status === "ok") {
+          const all = this.limitsFile();
+          all[accountId] = addSnapshot(all[accountId] || [], { ts: now, limits: read.limits, plan: read.plan });
+          this.writeJson(this.paths.limits, all);
+        }
+        return read;
+      }
+      // the accounts the app has seen, most recently active first, plus any you added by hand; your names go on top
+      accounts() {
+        const saved = this.plugin.settings.claudeHub && this.plugin.settings.claudeHub.accounts || [];
+        const plan = this.planHistory();
+        const latest = (list) => list.length ? list[list.length - 1].ts : 0;
+        const seen = Object.keys(plan).sort((a, b) => latest(plan[b]) - latest(plan[a]));
+        const out = seen.map((id, i) => Object.assign({ id, label: `Account ${i + 1}`, found: true }, saved.find((a) => a.id === id)));
+        for (const a of saved) if (!plan[a.id]) out.push(a);
+        return out;
+      }
+      // a claude.ai page in the account's own storage, so two accounts stay signed in side by side
+      makePage(account) {
+        const page = document.createElement("webview");
+        page.setAttribute("partition", `persist:evs-claude-${account.id}`);
+        page.setAttribute("src", USAGE_URL);
+        return page;
+      }
+      // asks an open page for the numbers
+      async readPage(account, page) {
+        await new Promise((r) => setTimeout(r, 2500));
+        const report = await page.executeJavaScript(READER);
+        const read = this.record(account.id, report);
+        this.status = Object.assign(this.status || {}, { [account.id]: { status: read.status, at: Date.now() } });
+        this.notify();
+        return read;
+      }
+      // reads one account without showing anything: opens its page off screen, reads, closes it
+      checkAccount(account) {
+        return new Promise((resolve) => {
+          const page = this.makePage(account);
+          page.style.cssText = "position:fixed;left:-4000px;top:0;width:1100px;height:800px;";
+          let finished = false;
+          const finish = (read) => {
+            if (finished) return;
+            finished = true;
+            window.clearTimeout(timer);
+            page.remove();
+            resolve(read);
+          };
+          const timer = window.setTimeout(() => {
+            this.status = Object.assign(this.status || {}, { [account.id]: { status: "error", at: Date.now() } });
+            this.notify();
+            finish({ status: "error", limits: {} });
+          }, 45e3);
+          let loaded = false;
+          page.addEventListener("did-finish-load", () => {
+            if (loaded) return;
+            loaded = true;
+            this.readPage(account, page).then(finish, () => finish({ status: "error", limits: {} }));
+          });
+          document.body.appendChild(page);
+        });
+      }
+      // the timer leaves a logged-out account alone until you log in or ask
+      async checkAll({ force = false } = {}) {
+        for (const a of this.accounts()) {
+          const st = this.status && this.status[a.id];
+          if (a.login && (force || !st || st.status !== "login")) await this.checkAccount(a);
+        }
+      }
+    };
+    module2.exports = { ClaudeUsage: ClaudeUsage2, readReport, READER, USAGE_URL };
+  }
+});
+
+// src/views/claudehub.js
+var require_claudehub2 = __commonJS({
+  "src/views/claudehub.js"(exports2, module2) {
+    "use strict";
+    var { ItemView, Modal, Notice: Notice2, setIcon: setIcon2 } = require("obsidian");
+    var { CLAUDE_HUB: CLAUDE_HUB2, SKILLS_GRAPH } = require_constants();
+    var { REALMS: REALMS2, savedAsRealm: savedAsRealm2 } = require_realms();
+    var H = require_claudehub();
+    var TABS = [["skills", "Skills", "sparkles"], ["tree", "Tree", "list-tree"], ["usage", "Usage", "activity"]];
+    var RANGES = [["5h", "5 hours"], ["day", "24 hours"], ["week", "Week"], ["month", "Month"], ["lifetime", "Lifetime"]];
+    var SOURCES = [["all", "All"], ["personal", "Yours"], ["synced", "Synced"], ["plugin", "Plugins"]];
+    var SOURCE_NAMES = { personal: "Yours (shared by both accounts)", synced: "Synced from claude.ai", plugin: "Plugins" };
+    var SORTS = [["used", "Most used"], ["recent", "Recently changed"], ["name", "Name"]];
+    var STATUS = { ok: "Up to date", login: "Log in to see limits", unread: "Couldn't read the page", error: "Couldn't reach claude.ai" };
+    var SVG = "http://www.w3.org/2000/svg";
+    var svg = (parent, tag, attrs = {}) => {
+      const n = document.createElementNS(SVG, tag);
+      for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+      parent.appendChild(n);
+      return n;
+    };
+    var chartIds = 0;
+    function fillChart(parent, points, { height = 150, maxY = null, fmt = H.fmtTokens, when = (x) => new Date(x).toLocaleDateString(), empty = "Nothing here yet" } = {}) {
+      const box = parent.createDiv({ cls: "evs-cl-chart", attr: { style: `height:${height}px` } });
+      if (!points.length) {
+        box.addClass("is-empty");
+        box.setText(empty);
+        return box;
+      }
+      const W = 1e3, H_ = height;
+      const { line, area, coords } = H.chartPaths(points, W, H_, { maxY });
+      const wipe = box.createDiv({ cls: "evs-cl-wipe" });
+      const s = svg(wipe, "svg", { viewBox: `0 0 ${W} ${H_}`, preserveAspectRatio: "none" });
+      const id = `evs-cl-fill-${++chartIds}`;
+      const grad = svg(svg(s, "defs"), "linearGradient", { id, x1: 0, y1: 0, x2: 0, y2: 1 });
+      svg(grad, "stop", { offset: "0%", "stop-color": "var(--evs-accent, var(--interactive-accent))", "stop-opacity": "0.55" });
+      svg(grad, "stop", { offset: "100%", "stop-color": "var(--evs-accent, var(--interactive-accent))", "stop-opacity": "0.02" });
+      svg(s, "path", { d: area, fill: `url(#${id})` });
+      svg(s, "path", { d: line, class: "evs-cl-line", "vector-effect": "non-scaling-stroke" });
+      const axis = box.createDiv({ cls: "evs-cl-axis" });
+      axis.createSpan({ text: when(points[0].x) });
+      axis.createSpan({ text: `peak ${fmt(Math.max(...points.map((p) => p.y)))}` });
+      axis.createSpan({ text: when(points[points.length - 1].x) });
+      const dot = box.createDiv({ cls: "evs-cl-dot" }), tip = box.createDiv({ cls: "evs-cl-tip" });
+      dot.hide();
+      tip.hide();
+      wipe.onmousemove = (e) => {
+        const r = wipe.getBoundingClientRect(), fx = (e.clientX - r.left) / r.width * W;
+        let best = coords[0];
+        for (const c of coords) if (Math.abs(c.x - fx) < Math.abs(best.x - fx)) best = c;
+        const left = best.x / W * r.width, top = best.y / H_ * r.height;
+        dot.show();
+        tip.show();
+        dot.style.left = `${left}px`;
+        dot.style.top = `${top}px`;
+        tip.style.left = `${Math.min(left, r.width - 120)}px`;
+        tip.setText(`${when(best.raw.x)}: ${fmt(best.raw.y)}`);
+      };
+      wipe.onmouseleave = () => {
+        dot.hide();
+        tip.hide();
+      };
+      return box;
+    }
+    function fillBar(parent, fraction, { warn = false } = {}) {
+      const pct = Math.max(0, Math.min(1, fraction)) * 100;
+      const bar = parent.createDiv({ cls: "evs-cl-bar" + (warn && pct >= 90 ? " is-hot" : warn && pct >= 75 ? " is-warm" : "") });
+      const fill = bar.createDiv({ cls: "evs-cl-bar-fill" });
+      requestAnimationFrame(() => requestAnimationFrame(() => fill.style.width = `${pct}%`));
+      return bar;
+    }
+    var AskModal = class extends Modal {
+      constructor(app, { title, fields, submit, onSubmit }) {
+        super(app);
+        this.spec = { title, fields, submit, onSubmit };
+      }
+      onOpen() {
+        const { title, fields, submit, onSubmit } = this.spec;
+        this.titleEl.setText(title);
+        this.modalEl.addClass("evs-cl-modal");
+        const inputs = {};
+        for (const f of fields) {
+          const label = this.contentEl.createEl("label", { cls: "evs-cl-field", text: f.label });
+          const input = label.createEl(f.long ? "textarea" : "input", { attr: f.long ? { rows: 4 } : { type: "text" } });
+          input.value = f.value || "";
+          input.placeholder = f.hint || "";
+          inputs[f.key] = input;
+        }
+        const error = this.contentEl.createDiv({ cls: "evs-cl-error" });
+        const bar = this.contentEl.createDiv({ cls: "evs-cl-row" });
+        const go = bar.createEl("button", { text: submit, cls: "mod-cta" });
+        bar.createEl("button", { text: "Cancel" }).onclick = () => this.close();
+        go.onclick = async () => {
+          const values = {};
+          for (const key of Object.keys(inputs)) values[key] = inputs[key].value.trim();
+          try {
+            await onSubmit(values);
+            this.close();
+          } catch (e) {
+            error.setText(e.message);
+          }
+        };
+        Object.values(inputs)[0]?.focus();
+      }
+      onClose() {
+        this.contentEl.empty();
+      }
+    };
+    var SkillEditor = class extends Modal {
+      constructor(plugin, skill, onSaved) {
+        super(plugin.app);
+        this.plugin = plugin;
+        this.skill = skill;
+        this.onSaved = onSaved;
+      }
+      onOpen() {
+        const lib = this.plugin.skills;
+        this.modalEl.addClass("evs-cl-editor");
+        this.titleEl.setText(`Edit ${this.skill.name}`);
+        const mtime = require("fs").statSync(this.skill.file).mtimeMs;
+        const area = this.contentEl.createEl("textarea", { cls: "evs-cl-editor-text" });
+        area.value = lib.readText(this.skill);
+        const error = this.contentEl.createDiv({ cls: "evs-cl-error" });
+        const bar = this.contentEl.createDiv({ cls: "evs-cl-row" });
+        const save = async (force) => {
+          try {
+            await lib.save(this.skill, area.value, { mtime, force });
+            new Notice2(`${this.skill.name} saved. The earlier version is kept.`);
+            this.close();
+            this.onSaved();
+          } catch (e) {
+            error.setText(e.message);
+            if (e.code === "CHANGED" && !bar.querySelector(".mod-warning")) bar.createEl("button", { text: "Save mine anyway (theirs is kept in History)", cls: "mod-warning" }).onclick = () => save(true);
+          }
+        };
+        bar.createEl("button", { text: "Save", cls: "mod-cta" }).onclick = () => save(false);
+        bar.createEl("button", { text: "Cancel" }).onclick = () => this.close();
+      }
+      onClose() {
+        this.contentEl.empty();
+      }
+    };
+    var AccountPage = class extends Modal {
+      constructor(plugin, account, onDone) {
+        super(plugin.app);
+        this.plugin = plugin;
+        this.account = account;
+        this.onDone = onDone;
+      }
+      onOpen() {
+        const usage = this.plugin.claudeUsage;
+        this.modalEl.addClass("evs-cl-page");
+        this.titleEl.setText(`${this.account.label}: claude.ai`);
+        const bar = this.contentEl.createDiv({ cls: "evs-cl-row" });
+        bar.createEl("button", { text: "Done", cls: "mod-cta" }).onclick = () => this.close();
+        bar.createDiv({ cls: "evs-hint", text: "Sign in here yourself with Continue with email. Continue with Google can't work in this window. Click Done and the numbers update." });
+        const page = usage.makePage(this.account);
+        this.page = page;
+        this.contentEl.appendChild(page);
+      }
+      onClose() {
+        this.page?.remove();
+        this.contentEl.empty();
+        this.plugin.claudeUsage.checkAccount(this.account).then(() => this.onDone());
+      }
+    };
+    var ClaudeHubView2 = class extends ItemView {
+      constructor(leaf, plugin) {
+        super(leaf);
+        this.plugin = plugin;
+        this.tab = "skills";
+        this.selected = null;
+        this.search = "";
+        this.source = "all";
+        this.sort = "used";
+        this.range = "week";
+        this.project = null;
+        this.token = 0;
+        this.onUsage = () => this.usageChanged();
+      }
+      getViewType() {
+        return CLAUDE_HUB2;
+      }
+      getDisplayText() {
+        return "Claude hub";
+      }
+      getIcon() {
+        return "brain-circuit";
+      }
+      getState() {
+        return { tab: this.tab, selected: this.selected, range: this.range };
+      }
+      async setState(state, result) {
+        if (state) {
+          if (state.tab) this.tab = state.tab;
+          if ("selected" in state) this.selected = state.selected || null;
+          if (state.range) this.range = state.range;
+        }
+        await super.setState(state, result);
+        this.render();
+      }
+      async onOpen() {
+        this.contentEl.addClass("evs-claude-hub");
+        this.plugin.claudeUsage.listeners.add(this.onUsage);
+        this.render();
+        this.plugin.claudeUsage.scan().catch(() => {
+        });
+        this.registerInterval(window.setInterval(() => this.keepLive(), 6e4));
+        this.registerEvent(this.app.workspace.on("active-leaf-change", (leaf) => {
+          if (leaf === this.leaf) this.keepLive();
+        }));
+      }
+      async onClose() {
+        this.plugin.claudeUsage.listeners.delete(this.onUsage);
+      }
+      canRedraw() {
+        const el = this.contentEl, active = document.activeElement;
+        return H.canAutoRefresh({
+          tab: this.tab,
+          visible: el.offsetParent !== null,
+          modal: !!document.querySelector(".modal-container"),
+          hovering: !!el.querySelector(".evs-cl-chart:hover"),
+          typing: !!active && el.contains(active) && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName)
+        });
+      }
+      // reads what's new in the logs, then redraws without replaying the fill animations
+      async keepLive() {
+        if (!this.canRedraw()) return;
+        await this.plugin.claudeUsage.scan().catch(() => {
+        });
+        if (this.canRedraw()) this.render({ quiet: true });
+      }
+      // a scan moving along only redraws its progress; a finished one or new limits redraw the usage. Skills stay put
+      // unless you're not typing in them
+      usageChanged() {
+        const usage = this.plugin.claudeUsage;
+        if (usage.progress && this.progressEl) {
+          this.progressEl.setText(this.scanText());
+          return;
+        }
+        if (usage.progress || usage.scanning || this.tab === "tree") return;
+        if (this.tab === "usage" ? this.canRedraw() : !this.contentEl.contains(document.activeElement)) this.render({ quiet: true });
+      }
+      scanText() {
+        const p = this.plugin.claudeUsage.progress;
+        return p && p.total ? `Reading your session logs: ${Math.round(p.done / p.total * 100)}%` : "";
+      }
+      stats() {
+        const events = this.plugin.claudeUsage.load().skills;
+        const map = /* @__PURE__ */ new Map();
+        for (const s of this.plugin.skills.list()) map.set(s.id, H.skillStats(events, s.ids));
+        return map;
+      }
+      go(patch) {
+        Object.assign(this, patch);
+        this.app.workspace.requestSaveLayout();
+        this.render();
+      }
+      render({ quiet = false } = {}) {
+        const el = this.contentEl;
+        const scroll = el.scrollTop;
+        el.toggleClass("is-quiet", quiet);
+        el.empty();
+        this.progressEl = null;
+        const bar = el.createDiv({ cls: "evs-cl-tabs" });
+        for (const [id, label, icon] of TABS) {
+          const b = bar.createEl("button", { cls: id === this.tab ? "is-active" : "" });
+          setIcon2(b.createSpan(), icon);
+          b.createSpan({ text: label });
+          b.onclick = () => this.go({ tab: id });
+        }
+        this.progressEl = bar.createSpan({ cls: "evs-cl-progress", text: this.scanText() });
+        const body = el.createDiv({ cls: "evs-cl-body" });
+        if (this.tab === "tree") this.renderTree(body);
+        else if (this.tab === "usage") this.renderUsage(body);
+        else this.renderSkills(body);
+        el.scrollTop = scroll;
+      }
+      // ---- Skills ----
+      renderSkills(body) {
+        const lib = this.plugin.skills, skills = lib.list(), stats = this.stats();
+        const used = skills.filter((s) => stats.get(s.id).count);
+        const tiles = body.createDiv({ cls: "evs-rc-tiles" });
+        const weekAgo = Date.now() - 7 * 864e5;
+        for (const [n, label] of [[skills.length, "Skills"], [skills.filter((s) => s.source === "personal").length, "Yours"], [skills.filter((s) => stats.get(s.id).last > weekAgo).length, "Used this week"], [skills.length - used.length, "Never used here"], [skills.filter((s) => s.problems.length).length, "To fix"]]) {
+          const t = tiles.createDiv({ cls: "evs-rc-tile is-static" });
+          t.createDiv({ cls: "evs-rc-tile-n", text: String(n) });
+          t.createDiv({ cls: "evs-rc-tile-label", text: label });
+        }
+        const bar = body.createDiv({ cls: "evs-cl-row evs-cl-tools" });
+        const search = bar.createEl("input", { attr: { type: "search", placeholder: "Search skills" } });
+        search.value = this.search;
+        search.oninput = () => {
+          this.search = search.value;
+          this.drawCards(stats);
+        };
+        const group = bar.createDiv({ cls: "evs-rc-tabs" });
+        for (const [id, label] of SOURCES) {
+          const b = group.createEl("button", { text: label, cls: this.source === id ? "is-active" : "" });
+          b.onclick = () => this.go({ source: id });
+        }
+        const sort = bar.createEl("select", { cls: "dropdown" });
+        for (const [id, label] of SORTS) sort.createEl("option", { text: label, value: id });
+        sort.value = this.sort;
+        sort.onchange = () => this.go({ sort: sort.value });
+        bar.createEl("button", { text: "New skill", cls: "mod-cta" }).onclick = () => this.newSkill();
+        bar.createEl("button", { text: "Save a version now" }).onclick = async () => {
+          const touched = await lib.snapshot();
+          new Notice2(touched.length ? `Saved a version of ${touched.length} skill(s)` : "Nothing changed since the last version");
+        };
+        this.graphBar(body);
+        const split = body.createDiv({ cls: "evs-cl-split" });
+        this.cardsEl = split.createDiv({ cls: "evs-cl-cards" });
+        this.detailEl = split.createDiv({ cls: "evs-cl-detail" });
+        this.drawCards(stats);
+        this.drawDetail(stats);
+      }
+      // opens the skills as the neural graph, in any built-in or saved realm
+      graphBar(parent) {
+        const p = this.plugin;
+        const bar = parent.createDiv({ cls: "evs-cl-row evs-cl-graphbar" });
+        setIcon2(bar.createSpan({ cls: "evs-cl-ico" }), "sparkles");
+        bar.createSpan({ text: "See them as a graph" });
+        const realm = bar.createEl("select", { cls: "dropdown" });
+        realm.createEl("option", { text: "Current realm", value: "" });
+        const mine = p.settings.shapes || [];
+        if (mine.length) {
+          const g = realm.createEl("optgroup", { attr: { label: "My realms" } });
+          for (const item of mine) g.createEl("option", { text: item.name, value: `mine:${item.name}` });
+        }
+        const groups = /* @__PURE__ */ new Map();
+        for (const r of REALMS2) {
+          if (!groups.has(r.group)) groups.set(r.group, realm.createEl("optgroup", { attr: { label: r.group } }));
+          groups.get(r.group).createEl("option", { text: r.name, value: `realm:${r.name}` });
+        }
+        bar.createEl("button", { text: "Open graph", cls: "mod-cta" }).onclick = async () => {
+          const v = realm.value;
+          if (v.startsWith("realm:")) p.setRealm(REALMS2.find((r) => r.name === v.slice(6)));
+          else if (v.startsWith("mine:")) p.setRealm(savedAsRealm2(mine.find((m) => m.name === v.slice(5))));
+          await p.openGraph(SKILLS_GRAPH);
+        };
+        bar.createSpan({ cls: "evs-hint", text: "Lines show skills that mention each other. Bigger means used more. A realm changes your main graph's look too, and Undo Realm steps back." });
+      }
+      visible(stats) {
+        const q = this.search.trim().toLowerCase();
+        const list = this.plugin.skills.list().filter((s) => (this.source === "all" || s.source === this.source) && (!q || s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q) || s.family.toLowerCase().includes(q)));
+        if (this.sort === "used") list.sort((a, b) => stats.get(b.id).count - stats.get(a.id).count || a.name.localeCompare(b.name));
+        else if (this.sort === "recent") list.sort((a, b) => b.mtime - a.mtime);
+        else list.sort((a, b) => a.name.localeCompare(b.name));
+        return list;
+      }
+      drawCards(stats) {
+        const el = this.cardsEl;
+        el.empty();
+        const list = this.visible(stats);
+        if (!list.length) el.createDiv({ cls: "evs-hint", text: "No skills match." });
+        const top = Math.max(1, ...list.map((s) => stats.get(s.id).count));
+        for (const s of list) {
+          const st = stats.get(s.id);
+          const c = el.createDiv({ cls: "evs-cl-card" + (this.selected === s.id ? " is-active" : "") });
+          const head = c.createDiv({ cls: "evs-cl-card-head" });
+          head.createSpan({ cls: "evs-cl-name", text: s.name });
+          if (s.problems.length) setIcon2(head.createSpan({ cls: "evs-cl-warn", attr: { "aria-label": s.problems.join("\n") } }), "alert-triangle");
+          c.createDiv({ cls: "evs-cl-meta", text: `${s.family} \xB7 ${st.count ? `${H.plural(st.count, "use")}, ${H.agoText(st.last)}` : "not used here"}` });
+          fillBar(c, st.count / top);
+          c.onclick = () => this.go({ selected: s.id });
+        }
+      }
+      drawDetail(stats) {
+        const el = this.detailEl, lib = this.plugin.skills;
+        el.empty();
+        const s = this.selected && lib.byId(this.selected);
+        if (!s) {
+          el.createDiv({ cls: "evs-hint", text: "Pick a skill to see how it's used, its versions and what to do with it." });
+          return;
+        }
+        const st = stats.get(s.id);
+        el.createDiv({ cls: "evs-cl-title", text: s.name });
+        el.createDiv({ cls: "evs-cl-meta", text: `${SOURCE_NAMES[s.source]}${s.plugin ? ` \xB7 ${s.plugin}` : ""}${s.origin ? ` \xB7 ${s.origin}` : ""} \xB7 changed ${H.agoText(s.mtime)}` });
+        el.createDiv({ cls: "evs-cl-desc", text: s.description || "No description." });
+        for (const p of s.problems) el.createDiv({ cls: "evs-rc-ins is-warn", text: p });
+        const acts = el.createDiv({ cls: "evs-cl-row" });
+        if (s.editable) acts.createEl("button", { text: "Edit", cls: "mod-cta" }).onclick = () => new SkillEditor(this.plugin, s, () => this.render()).open();
+        acts.createEl("button", { text: "Copy upgrade prompt" }).onclick = async () => {
+          await navigator.clipboard.writeText(H.upgradePrompt(s, st));
+          new Notice2("Copied. Paste it into a Claude session on either account.");
+        };
+        acts.createEl("button", { text: "Open folder" }).onclick = () => require("electron").shell.openPath(s.dir);
+        el.createDiv({ cls: "evs-cl-sub", text: "Use on this PC" });
+        el.createDiv({ cls: "evs-cl-big", text: st.count ? `${H.plural(st.count, "use")}, last ${H.agoText(st.last)}` : "Not used yet" });
+        if (st.count) {
+          el.createDiv({ cls: "evs-cl-meta", text: `Claude picked it ${H.plural(st.count - st.byYou, "time")}, you typed it ${H.plural(st.byYou, "time")}` });
+          const now = Date.now();
+          fillChart(el, st.weeks.map((y, i) => ({ x: now - (11 - i) * 7 * 864e5, y })), { height: 80, fmt: (n) => H.plural(n, "use"), when: (x) => `Week of ${new Date(x).toLocaleDateString()}` });
+          for (const p of st.projects.slice(0, 5)) {
+            const row = el.createDiv({ cls: "evs-cl-barrow" });
+            row.createSpan({ text: p.name });
+            fillBar(row, p.n / st.count);
+            row.createSpan({ text: String(p.n) });
+          }
+        }
+        if (s.mentions.length) {
+          el.createDiv({ cls: "evs-cl-sub", text: "Works with" });
+          const row = el.createDiv({ cls: "evs-cl-row" });
+          for (const name of s.mentions) {
+            const other = lib.list().find((x) => x.name.toLowerCase() === name);
+            if (other) row.createEl("button", { text: other.name }).onclick = () => this.go({ selected: other.id });
+          }
+        }
+        if (!s.editable) return;
+        el.createDiv({ cls: "evs-cl-sub", text: "Versions" });
+        const list = el.createDiv({ cls: "evs-cl-versions", text: "Loading\u2026" });
+        const token = ++this.token;
+        lib.history(s).then((versions) => {
+          if (token !== this.token) return;
+          list.empty();
+          if (!versions.length) list.createDiv({ cls: "evs-hint", text: "No versions yet. One is saved every 30 minutes when something changed, and around every edit here." });
+          versions.forEach((v, i) => {
+            const row = list.createDiv({ cls: "evs-cl-version" });
+            row.createSpan({ text: `${new Date(v.at).toLocaleString()} \xB7 ${v.note}` });
+            if (i === 0) return;
+            row.createEl("button", { text: "Restore" }).onclick = async () => {
+              if (!window.confirm(`Put ${s.name} back to this version? What's there now is saved first, so you can undo this.`)) return;
+              await lib.restore(s, v.hash);
+              new Notice2(`${s.name} restored`);
+              this.render();
+            };
+          });
+        });
+      }
+      newSkill() {
+        new AskModal(this.app, {
+          title: "New skill",
+          submit: "Create skill",
+          fields: [
+            { key: "name", label: "Name (lowercase and hyphens)", hint: "emx-sound-designer" },
+            { key: "description", label: "When should Claude use it?", long: true, hint: "Use whenever the user asks for\u2026" }
+          ],
+          onSubmit: async ({ name, description }) => {
+            const s = await this.plugin.skills.create(name, description);
+            this.go({ tab: "skills", selected: s.id, source: "all", search: "" });
+            new Notice2(`${name} created. Both accounts can use it in their next session.`);
+          }
+        }).open();
+      }
+      // ---- Tree ----
+      renderTree(body) {
+        const skills = this.plugin.skills.list(), stats = this.stats();
+        this.graphBar(body);
+        for (const [source, title] of Object.entries(SOURCE_NAMES)) {
+          const inSource = skills.filter((s) => s.source === source);
+          if (!inSource.length) continue;
+          const trunk = body.createEl("details", { cls: "evs-cl-trunk", attr: { open: "" } });
+          trunk.createEl("summary", { text: `${title} \xB7 ${inSource.length}` });
+          const families = /* @__PURE__ */ new Map();
+          for (const s of inSource) (families.get(s.family) || families.set(s.family, []).get(s.family)).push(s);
+          for (const [family, list] of Array.from(families).sort((a, b) => a[0].localeCompare(b[0]))) {
+            const uses = list.reduce((n, s) => n + stats.get(s.id).count, 0);
+            const branch = trunk.createEl("details", { cls: "evs-cl-branch", attr: source === "personal" ? { open: "" } : {} });
+            branch.createEl("summary", { text: `${family} \xB7 ${H.plural(list.length, "skill")} \xB7 ${H.plural(uses, "use")}` });
+            const top = Math.max(1, ...list.map((s) => stats.get(s.id).count));
+            for (const s of list.sort((a, b) => stats.get(b.id).count - stats.get(a.id).count)) {
+              const n = stats.get(s.id).count;
+              const leaf = branch.createDiv({ cls: "evs-cl-barrow evs-cl-leaf" });
+              leaf.createSpan({ text: s.name + (s.problems.length ? " \u26A0" : "") });
+              fillBar(leaf, n / top);
+              leaf.createSpan({ text: String(n) });
+              leaf.onclick = () => this.go({ tab: "skills", selected: s.id, source: "all", search: "" });
+            }
+          }
+        }
+      }
+      // ---- Usage ----
+      renderUsage(body) {
+        this.renderAccounts(body);
+        const cache = this.plugin.claudeUsage.load();
+        const head = body.createDiv({ cls: "evs-cl-row evs-cl-head" });
+        head.createDiv({ cls: "evs-cl-title", text: "This PC, all accounts" });
+        const group = head.createDiv({ cls: "evs-rc-tabs" });
+        for (const [id, label] of RANGES) {
+          const b = group.createEl("button", { text: label, cls: this.range === id ? "is-active" : "" });
+          b.onclick = () => this.go({ range: id });
+        }
+        const r = H.usageRange(this.range);
+        const data = H.rollup(cache.hours, { from: r.from, to: r.to, size: r.size, project: this.project });
+        const every = H.rollup(cache.hours, { from: r.from, to: r.to, size: r.size });
+        if (this.project) {
+          const clear = head.createEl("button", { text: `${this.project} \u2715` });
+          clear.onclick = () => this.go({ project: null });
+        }
+        body.createDiv({ cls: "evs-hint", text: "From Claude Code's logs here. The logs don't say which account ran a session, so this adds both together. It doesn't include chats on claude.ai. Cache reads are shown apart because they weigh far less." });
+        const tiles = body.createDiv({ cls: "evs-rc-tiles" });
+        const t = data.totals;
+        for (const [n, label] of [[H.fmtTokens(t.tokens), `Tokens, ${r.label}`], [H.fmtTokens(t.output), "Written by Claude"], [H.fmtTokens(t.cacheRead), "Cache reads"], [t.messages.toLocaleString(), "Replies"], [data.projects.length, "Projects"]]) {
+          const c = tiles.createDiv({ cls: "evs-rc-tile is-static" });
+          c.createDiv({ cls: "evs-rc-tile-n", text: String(n) });
+          c.createDiv({ cls: "evs-rc-tile-label", text: label });
+        }
+        const hourly = r.size === "hour";
+        fillChart(body, data.series, { height: 200, empty: this.plugin.claudeUsage.scanning ? "Reading your session logs\u2026" : "No Claude Code use in this time", when: (x) => hourly ? new Date(x).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : new Date(x).toLocaleDateString() });
+        const cols = body.createDiv({ cls: "evs-cl-cols" });
+        const bars = (title, rows, click) => {
+          const col = cols.createDiv({ cls: "evs-cl-col" });
+          col.createDiv({ cls: "evs-cl-sub", text: title });
+          if (!rows.length) col.createDiv({ cls: "evs-hint", text: "Nothing yet." });
+          const top = Math.max(1, rows[0]?.tokens || 1);
+          for (const row of rows.slice(0, 12)) {
+            const line = col.createDiv({ cls: "evs-cl-barrow" + (click ? " is-click" : "") + (this.project === row.name ? " is-active" : "") });
+            line.createSpan({ text: row.name });
+            fillBar(line, row.tokens / top);
+            line.createSpan({ text: H.fmtTokens(row.tokens) });
+            if (click) line.onclick = () => click(row.name);
+          }
+        };
+        bars("By project (click to filter)", every.projects, (name) => this.go({ project: this.project === name ? null : name }));
+        bars("By model", data.models);
+        this.skillsColumn(cols);
+      }
+      skillsColumn(cols) {
+        const r = H.usageRange(this.range);
+        const tally = /* @__PURE__ */ new Map();
+        for (const [name, ts, project] of this.plugin.claudeUsage.load().skills) {
+          if (ts < r.from || this.project && project !== this.project) continue;
+          tally.set(name, (tally.get(name) || 0) + 1);
+        }
+        const lib = this.plugin.skills.list();
+        const rows = Array.from(tally, ([name, n]) => ({ name, n, skill: lib.find((s) => s.ids.includes(name)) })).filter((x) => x.skill).sort((a, b) => b.n - a.n);
+        const col = cols.createDiv({ cls: "evs-cl-col" });
+        col.createDiv({ cls: "evs-cl-sub", text: "Top skills" });
+        if (!rows.length) col.createDiv({ cls: "evs-hint", text: "None in this time." });
+        for (const row of rows.slice(0, 12)) {
+          const line = col.createDiv({ cls: "evs-cl-barrow is-click" });
+          line.createSpan({ text: row.skill.name });
+          fillBar(line, row.n / rows[0].n);
+          line.createSpan({ text: String(row.n) });
+          line.onclick = () => this.go({ tab: "skills", selected: row.skill.id, source: "all", search: "" });
+        }
+      }
+      renderAccounts(body) {
+        const usage = this.plugin.claudeUsage, accounts = usage.accounts();
+        const head = body.createDiv({ cls: "evs-cl-row evs-cl-head" });
+        head.createDiv({ cls: "evs-cl-title", text: "Your Claude accounts" });
+        head.createEl("button", { text: "Add account", cls: accounts.length ? "" : "mod-cta" }).onclick = () => this.addAccount();
+        if (accounts.some((a) => a.login)) head.createEl("button", { text: "Check now" }).onclick = () => usage.checkAll({ force: true });
+        if (!accounts.length) {
+          body.createDiv({ cls: "evs-hint", text: "No account's usage found on this PC yet. Add an account and log in to read its limits from claude.ai. Your sign-in stays in that page's own browser storage. The vault only keeps the percentages." });
+          return;
+        }
+        const grid = body.createDiv({ cls: "evs-cl-accounts" });
+        for (const a of accounts) {
+          const history = usage.history(a.id), latest = H.latestLimits(history), keys = Object.keys(latest);
+          const card = grid.createDiv({ cls: "evs-cl-account" });
+          const top = card.createDiv({ cls: "evs-cl-row" });
+          top.createDiv({ cls: "evs-cl-name", text: a.label });
+          const st = usage.status && usage.status[a.id];
+          const last = history[history.length - 1];
+          const problem = a.login && st && st.status !== "ok";
+          top.createSpan({ cls: "evs-cl-state" + (problem ? " is-warn" : ""), text: problem ? STATUS[st.status] : last ? `As of ${H.agoText(last.ts)}` : "Not read yet" });
+          for (const key of keys) {
+            const l = latest[key];
+            const line = card.createDiv({ cls: "evs-cl-gauge" });
+            const words = line.createDiv({ cls: "evs-cl-gauge-head" });
+            words.createSpan({ text: l.label });
+            words.createSpan({ text: l.wasReset ? "0%, reset since the last reading" : `${Math.round(l.pct)}%${l.resets ? ` \xB7 ${H.untilText(l.resets)}` : ""}` });
+            fillBar(line, l.pct / 100, { warn: true });
+          }
+          const now = Date.now();
+          for (const [key, title, days] of [["five_hour", "5-hour, last 2 days", 2], ["seven_day", "Weekly, last 30 days", 30]]) {
+            const points = history.filter((h) => h.limits[key] && h.ts >= now - days * 864e5).map((h) => ({ x: h.ts, y: h.limits[key].pct }));
+            if (points.length < 2) continue;
+            card.createDiv({ cls: "evs-cl-sub", text: title });
+            fillChart(card, points, { height: 90, maxY: 100, fmt: (n) => `${Math.round(n)}%`, when: (x) => new Date(x).toLocaleString([], { month: "short", day: "numeric", hour: "numeric" }) });
+          }
+          if (!keys.length) card.createDiv({ cls: "evs-hint", text: "Log in, then the limits appear here." });
+          const acts = card.createDiv({ cls: "evs-cl-row" });
+          const logIn = !keys.length || a.login && st?.status === "login";
+          acts.createEl("button", { text: logIn ? "Log in" : a.login ? "Open claude.ai" : "Log in for reset times", cls: logIn ? "mod-cta" : "" }).onclick = () => this.openAccount(a);
+          acts.createEl("button", { text: "Rename" }).onclick = () => this.renameAccount(a);
+          if (a.found) continue;
+          acts.createEl("button", { text: "Remove" }).onclick = () => {
+            if (!window.confirm(`Remove ${a.label} from this list? Log out in its page first if you want its sign-in gone too.`)) return;
+            this.plugin.change((s) => s.claudeHub.accounts = s.claudeHub.accounts.filter((x) => x.id !== a.id));
+            this.render();
+          };
+        }
+        if (accounts.some((a) => a.found)) body.createDiv({ cls: "evs-hint", text: "This tab updates itself every minute. Limits come from the Claude desktop app's own record, with no login, and only change when the app takes a new reading, about every 5 minutes for an account in use. It names accounts only by an ID, so rename each once you can tell which is which." });
+      }
+      // keeps your name and login choice for an account, found on this PC or added by hand
+      saveAccount(account, patch) {
+        const { found, ...keep } = account;
+        this.plugin.change((s) => {
+          const list = s.claudeHub.accounts;
+          const at = list.findIndex((x) => x.id === account.id);
+          if (at >= 0) Object.assign(list[at], patch);
+          else list.push(Object.assign(keep, patch));
+        });
+      }
+      openAccount(account) {
+        this.saveAccount(account, { login: true });
+        new AccountPage(this.plugin, Object.assign({}, account, { login: true }), () => this.render()).open();
+      }
+      renameAccount(account) {
+        new AskModal(this.app, {
+          title: "Rename account",
+          submit: "Save",
+          fields: [{ key: "label", label: "A name for it", value: account.label }],
+          onSubmit: async ({ label }) => {
+            if (!label) throw new Error("Give it a name");
+            this.saveAccount(account, { label });
+            this.render();
+          }
+        }).open();
+      }
+      addAccount() {
+        const n = this.plugin.claudeUsage.accounts().length + 1;
+        new AskModal(this.app, {
+          title: "Add a Claude account",
+          submit: "Add and log in",
+          fields: [{ key: "label", label: "A name for it", value: `Account ${n}` }],
+          onSubmit: async ({ label }) => {
+            if (!label) throw new Error("Give it a name");
+            this.openAccount({ id: `a${Date.now().toString(36)}`, label });
+            this.render();
+          }
+        }).open();
+      }
+    };
+    module2.exports = { ClaudeHubView: ClaudeHubView2, fillChart, fillBar };
+  }
+});
+
 // src/main.js
 var { Plugin, Setting, Notice, MarkdownRenderChild, MarkdownView, debounce, setIcon } = require("obsidian");
-var { VIEW, PANEL, MISSION, TIMELINE, TASKS, RECAP, DECISIONS, PROJECTS, GUIDE, LOOK_KEYS, GRAPH_LOOK_KEYS, PRESETS, DEFAULTS, PROJECT_COLORS } = require_constants();
+var { VIEW, PANEL, MISSION, TIMELINE, TASKS, RECAP, DECISIONS, PROJECTS, GUIDE, CLAUDE_HUB, LOOK_KEYS, GRAPH_LOOK_KEYS, PRESETS, DEFAULTS, PROJECT_COLORS } = require_constants();
 var { rgb, rgba, mix, hash, fontFamily, merge, randomLook, partOfDay, starfield } = require_util();
 var { ProjectStore } = require_projects();
 var { BriefWriter } = require_briefs();
@@ -12646,6 +14160,9 @@ var { renderMission, MissionView, projectCss } = require_mission();
 var { NoteDecorator, decorateRendered, feelEditorExtension } = require_notes();
 var { TimelineView } = require_timeline();
 var { GuideView } = require_guide();
+var { SkillLibrary } = require_skills();
+var { ClaudeUsage } = require_claudeusage();
+var { ClaudeHubView } = require_claudehub2();
 var { REALMS, applyRealm, realmFromGraph, savedAsRealm } = require_realms();
 var HOW_TO = ["Tools/EMX Vault Studio/EMX Vault Studio - How to use.md", "_system/How to use.md"];
 var EmxVaultStudio = class extends Plugin {
@@ -12689,6 +14206,24 @@ var EmxVaultStudio = class extends Plugin {
     this.registerView(DECISIONS, (leaf) => new DecisionsView(leaf, this));
     this.registerView(PROJECTS, (leaf) => new ProjectsView(leaf, this));
     this.registerView(GUIDE, (leaf) => new GuideView(leaf, this));
+    this.skills = new SkillLibrary(this);
+    this.claudeUsage = new ClaudeUsage(this);
+    this.registerView(CLAUDE_HUB, (leaf) => new ClaudeHubView(leaf, this));
+    this.addRibbonIcon("brain-circuit", "Claude hub", () => this.openClaudeHub());
+    this.addCommand({ id: "open-claude-hub", name: "Claude hub: skills", callback: () => this.openClaudeHub({ tab: "skills" }) });
+    this.addCommand({ id: "open-claude-usage", name: "Claude hub: account usage", callback: () => this.openClaudeHub({ tab: "usage" }) });
+    const keepUp = () => {
+      if (this.settings.claudeHub.autoVersions) this.skills.snapshot().catch(() => {
+      });
+      this.claudeUsage.scan().catch(() => {
+      });
+    };
+    window.setTimeout(keepUp, 12e4);
+    this.registerInterval(window.setInterval(keepUp, 30 * 6e4));
+    this.registerInterval(window.setInterval(() => this.claudeUsage.checkAll().catch(() => {
+    }), 15 * 6e4));
+    window.setTimeout(() => this.claudeUsage.checkAll().catch(() => {
+    }), 45e3);
     this.addRibbonIcon("book-open", "Open Guide", () => this.openGuide());
     this.addCommand({ id: "open-guide", name: "Guide: every button explained", callback: () => this.openGuide() });
     this.addCommand({ id: "open-how-to", name: "How to use (the easy guide)", callback: () => this.openHowTo() });
@@ -13177,6 +14712,14 @@ Click to back up now`);
     const state = Object.assign({ kind: opts.kind || this.settings.recap.range, anchor: Date.now() }, opts.only !== void 0 ? { only: opts.only } : {}, { focus: opts.focus || null });
     await leaf.setViewState({ type: RECAP, active: true, state });
     await this.app.workspace.revealLeaf(leaf);
+  }
+  // the Claude hub: skills, the tree and usage
+  async openClaudeHub(state = {}) {
+    let leaf = this.app.workspace.getLeavesOfType(CLAUDE_HUB)[0];
+    if (!leaf) leaf = this.app.workspace.getLeaf("tab");
+    await leaf.setViewState({ type: CLAUDE_HUB, active: true, state });
+    await this.app.workspace.revealLeaf(leaf);
+    return leaf;
   }
   // the Workshop task board, for one project (or the one you're in)
   async openTasks(projectPath) {
